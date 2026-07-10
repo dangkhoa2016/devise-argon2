@@ -3,6 +3,30 @@ require 'argon2'
 module Devise
   module Models
     module Argon2
+      # Values <= M_COST_LOG2_MAXIMUM are interpreted as log2(KiB);
+      # values above it are treated as absolute byte counts and converted.
+      M_COST_LOG2_MAXIMUM = 30
+
+      def self.normalize_m_cost(m_cost, log2: nil)
+        return m_cost if m_cost.nil?
+        unless m_cost.is_a?(Numeric)
+          raise ArgumentError, "argon2_options[:m_cost] must be numeric, got #{m_cost.class}: #{m_cost.inspect}"
+        end
+        unless m_cost > 0
+          raise ArgumentError, "argon2_options[:m_cost] must be positive, got #{m_cost.inspect}"
+        end
+
+        treat_as_log2 = log2.nil? ? (m_cost <= M_COST_LOG2_MAXIMUM) : log2
+        value = treat_as_log2 ? m_cost.round : Math.log2(m_cost).ceil
+
+        if value > 31
+          raise ArgumentError,
+            "argon2_options[:m_cost] too large (#{m_cost}), max supported: 31 (log2) or #{1 << 31} (absolute)"
+        end
+
+        value
+      end
+
       def valid_password?(password)
         is_valid = hash_needs_update = false
         
@@ -47,6 +71,7 @@ module Devise
 
       def password_digest(password)
         hasher_options = self.class.argon2_options.except(:migrate_from_devise_argon2_v1)
+        hasher_options[:m_cost] = Devise::Models::Argon2.normalize_m_cost(hasher_options[:m_cost]) if hasher_options.key?(:m_cost)
         hasher_options[:secret] ||= self.class.pepper
         hasher = ::Argon2::Password.new(hasher_options)
         hasher.create(password)
@@ -98,6 +123,7 @@ module Devise
           work_factors.merge!(::Argon2::Profiles[self.class.argon2_options[:profile]])
         end
 
+        work_factors[:m_cost] = Devise::Models::Argon2.normalize_m_cost(work_factors[:m_cost])
         work_factors[:m_cost] = (1 << work_factors[:m_cost])
 
         work_factors

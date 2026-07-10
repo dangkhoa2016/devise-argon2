@@ -1,4 +1,3 @@
-# encoding: utf-8
 require 'spec_helper'
 require 'bcrypt'
 
@@ -29,6 +28,19 @@ describe Devise::Models::Argon2 do
       t_cost: hash_format.t_cost,
       p_cost: hash_format.p_cost
     }
+  end
+
+  describe 'Devise route setup' do
+    it 'registers User mapping alongside OldUser' do
+      expect(Devise.mappings).to have_key(:user)
+      expect(Devise.mappings).to have_key(:old_user)
+      expect(Devise.mappings[:user].class_name).to eq('User')
+    end
+
+    it 'provides User route helpers' do
+      helpers = Rails.application.routes.url_helpers
+      expect(helpers.method_defined?(:new_user_session_path)).to be true
+    end
   end
 
   describe 'valid_password?' do
@@ -300,6 +312,88 @@ describe Devise::Models::Argon2 do
       expect(work_factors(user.encrypted_password)).to eq(
         { m_cost: 1 << 4, t_cost: 3, p_cost: 2 }
       )
+    end
+
+    context 'argon2_options[:m_cost] is an absolute value' do
+      it 'converts absolute m_cost to correct absolute hash m_cost' do
+        Devise.argon2_options.merge!({ m_cost: 65536 })
+        user
+        expect(work_factors(user.encrypted_password)[:m_cost]).to eq(65536)
+      end
+
+      it 'handles m_cost as log2 when value is small' do
+        Devise.argon2_options.merge!({ m_cost: 16 })
+        user
+        expect(work_factors(user.encrypted_password)[:m_cost]).to eq(65536)
+      end
+    end
+  end
+
+  describe 'normalize_m_cost' do
+    it 'raises ArgumentError for non-numeric input' do
+      expect { Devise::Models::Argon2.normalize_m_cost('abc') }.to raise_error(ArgumentError, /must be numeric/)
+    end
+
+    it 'returns nil for nil input' do
+      expect(Devise::Models::Argon2.normalize_m_cost(nil)).to be_nil
+    end
+
+    it 'raises ArgumentError for zero' do
+      expect { Devise::Models::Argon2.normalize_m_cost(0) }.to raise_error(ArgumentError, /must be positive/)
+    end
+
+    it 'raises ArgumentError for Float zero' do
+      expect { Devise::Models::Argon2.normalize_m_cost(0.0) }.to raise_error(ArgumentError, /must be positive/)
+    end
+
+    it 'raises ArgumentError for negative values' do
+      expect { Devise::Models::Argon2.normalize_m_cost(-1) }.to raise_error(ArgumentError, /must be positive/)
+    end
+
+    it 'converts absolute value > 30 to log2' do
+      expect(Devise::Models::Argon2.normalize_m_cost(65536)).to eq(16)
+    end
+
+    it 'keeps log2 values <= 30 as-is' do
+      expect(Devise::Models::Argon2.normalize_m_cost(16)).to eq(16)
+    end
+
+    it 'treats value as log2 when log2: true' do
+      expect(Devise::Models::Argon2.normalize_m_cost(16, log2: true)).to eq(16)
+    end
+
+    it 'converts absolute value via log2 when log2: false' do
+      expect(Devise::Models::Argon2.normalize_m_cost(16, log2: false)).to eq(4)
+      expect(Devise::Models::Argon2.normalize_m_cost(65536, log2: false)).to eq(16)
+    end
+
+    it 'raises ArgumentError when log2 value exceeds 31' do
+      expect { Devise::Models::Argon2.normalize_m_cost(32, log2: true) }.to raise_error(ArgumentError, /too large/)
+    end
+
+    it 'raises ArgumentError when absolute value converts to log2 > 31' do
+      expect { Devise::Models::Argon2.normalize_m_cost(4294967296) }.to raise_error(ArgumentError, /too large/)
+    end
+
+    it 'converts float log2 value via rounding' do
+      expect(Devise::Models::Argon2.normalize_m_cost(16.5)).to eq(17)
+    end
+
+    it 'converts float absolute value via Math.log2' do
+      expect(Devise::Models::Argon2.normalize_m_cost(65536.0)).to eq(16)
+    end
+  end
+
+  describe 'update_without_callbacks' do
+    it 'uses Mongoid set() when Mongoid is available and model is registered' do
+      user.save!
+      mongoid_module = Module.new
+      models_list = [user.class]
+      stub_const('Mongoid', mongoid_module)
+      allow(mongoid_module).to receive(:models).and_return(models_list)
+      allow(user).to receive(:set)
+      user.send(:update_without_callbacks, { encrypted_password: 'new_hash' })
+      expect(user).to have_received(:set).with({ encrypted_password: 'new_hash' })
     end
   end
 
