@@ -63,8 +63,11 @@ module Devise
       end
 
       def password=(new_password)
-        self.password_salt = nil if migrate_hash_from_devise_argon2_v1?
-        super
+        set_password_with_v1_migration { super }
+      end
+
+      def reset_password(new_password, new_password_confirmation)
+        set_password_with_v1_migration(new_password, new_password_confirmation) { super }
       end
 
       protected
@@ -133,6 +136,38 @@ module Devise
         self.class.argon2_options[:migrate_from_devise_argon2_v1] &&
           defined?(password_salt) &&
           password_salt
+      end
+
+      def set_password_with_v1_migration(*args, &block)
+        if migrate_hash_from_devise_argon2_v1? && persisted?
+          with_argon2_transaction do
+            self.password_salt = nil
+            block.call(*args)
+          end
+        else
+          self.password_salt = nil if migrate_hash_from_devise_argon2_v1?
+          block.call(*args)
+        end
+      end
+
+      def with_argon2_transaction(&block)
+        if self.class.respond_to?(:transaction)
+          if respond_to?(:update_columns)
+            self.class.transaction(requires_new: true, &block)
+          else
+            self.class.transaction(&block)
+          end
+        else
+          yield
+        end
+      rescue => e
+        if defined?(::Mongoid::Errors::TransactionsNotSupported) && e.is_a?(::Mongoid::Errors::TransactionsNotSupported)
+          logger.warn("#{self.class.name} — database does not support transactions, " \
+                      "falling back to non-atomic password update")
+          yield
+        else
+          raise
+        end
       end
 
       module ClassMethods

@@ -384,6 +384,38 @@ describe Devise::Models::Argon2 do
     end
   end
 
+  describe 'with_argon2_transaction' do
+    it 'yields directly when model has no transaction method' do
+      allow(user.class).to receive(:respond_to?).with(:transaction).and_return(false)
+      result = nil
+      user.send(:with_argon2_transaction) { result = :executed }
+      expect(result).to eq(:executed)
+    end
+
+    it 'uses transaction without requires_new when update_columns is unavailable' do
+      allow(user).to receive(:respond_to?).and_call_original
+      allow(user).to receive(:respond_to?).with(:update_columns).and_return(false)
+
+      expect(user.class).to receive(:transaction).with(no_args)
+      user.send(:with_argon2_transaction) { }
+    end
+
+    it 'falls back to yield when Mongoid::Errors::TransactionsNotSupported is raised' do
+      unless defined?(::Mongoid::Errors::TransactionsNotSupported)
+        stub_const('Mongoid::Errors::TransactionsNotSupported', Class.new(StandardError))
+      end
+
+      allow(user.class).to receive(:transaction).and_raise(Mongoid::Errors::TransactionsNotSupported)
+
+      mock_logger = instance_double(Logger)
+      allow(user).to receive(:logger).and_return(mock_logger)
+      expect(mock_logger).to receive(:warn).with(/does not support transactions/)
+      result = nil
+      user.send(:with_argon2_transaction) { result = :executed }
+      expect(result).to eq(:executed)
+    end
+  end
+
   describe 'update_without_callbacks' do
     it 'uses Mongoid set() when Mongoid is available and model is registered' do
       user.save!
@@ -428,6 +460,54 @@ describe Devise::Models::Argon2 do
       end
 
       include_examples 'ways of resetting the password'
+    end
+
+    context 'v1 user persisted with transaction' do
+      let(:user) { OldUser.create!(password: CORRECT_PASSWORD, email: 'test@example.com') }
+
+      before do
+        Devise.argon2_options.merge!({ migrate_from_devise_argon2_v1: true })
+        v1_hash = ::Argon2::Password.create(
+          "#{CORRECT_PASSWORD}v1 salt#{Devise.pepper}"
+        )
+        user.send(:update_without_callbacks, password_salt: 'v1 salt', encrypted_password: v1_hash)
+      end
+
+      it 'atomically updates password_salt and encrypted_password' do
+        user.reset_password(NEW_PASSWORD, NEW_PASSWORD)
+        user.reload
+        expect(user.password_salt).to be_nil
+        expect(user.valid_password?(NEW_PASSWORD)).to be true
+      end
+
+      it 'does not corrupt state on failure' do
+        original_salt = user.password_salt
+        allow(user).to receive(:password_digest).and_raise(StandardError)
+
+        expect { user.reset_password(NEW_PASSWORD, NEW_PASSWORD) }
+          .to raise_error(StandardError)
+        user.reload
+        expect(user.password_salt).to eq(original_salt)
+      end
+
+      it 'wraps password= in transaction for persisted v1 user' do
+        user.password = NEW_PASSWORD
+        user.save!
+        user.reload
+        expect(user.password_salt).to be_nil
+        expect(user.valid_password?(NEW_PASSWORD)).to be true
+      end
+
+      it 'rolls back password= on failure for persisted v1 user' do
+        original_salt = user.password_salt
+        original_hash = user.encrypted_password
+        allow(user).to receive(:password_digest).and_raise(StandardError)
+
+        expect { user.password = NEW_PASSWORD }.to raise_error(StandardError)
+        user.reload
+        expect(user.password_salt).to eq(original_salt)
+        expect(user.encrypted_password).to eq(original_hash)
+      end
     end
   end
 end
