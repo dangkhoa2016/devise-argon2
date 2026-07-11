@@ -46,9 +46,15 @@ module Devise
         LOGGER_MUTEX.synchronize { @logger = logger }
       end
 
+      def self.included(base)
+        unless base.ancestors.include?(Devise::Models::DatabaseAuthenticatable)
+          raise LoadError, "Devise::Models::Argon2 must be included after Devise::Models::DatabaseAuthenticatable"
+        end
+      end
+
       def valid_password?(password)
-        return false if !password || password.bytesize > 4096
-        @migrate_v1 = nil
+        return false if !password || password.bytesize > MAX_PASSWORD_BYTES
+        invalidate_all_caches!
 
         # Run dummy Argon2 verify unconditionally so that every call path
         # through this method pays at least one Argon2 verification. This
@@ -71,21 +77,25 @@ module Devise
       end
 
       def password=(new_password)
+        invalidate_all_caches!
         set_password_with_v1_migration { super }
       end
 
       def reset_password(new_password, new_password_confirmation)
+        invalidate_all_caches!
         set_password_with_v1_migration(new_password, new_password_confirmation) { super }
       end
 
       protected
 
+      MAX_PASSWORD_BYTES = 4096
+
       def password_digest(password)
-        hasher_options = self.class.argon2_options.except(:migrate_from_devise_argon2_v1)
-        hasher_options[:m_cost] = Devise::Models::Argon2.normalize_m_cost(hasher_options[:m_cost]) if hasher_options.key?(:m_cost)
-        hasher_options[:secret] ||= self.class.pepper
-        hasher = ::Argon2::Password.new(hasher_options)
-        hasher.create(password)
+        raise ArgumentError, "password cannot be nil or falsy" unless password
+        if password.bytesize > MAX_PASSWORD_BYTES
+          raise ArgumentError, "password exceeds maximum length of #{MAX_PASSWORD_BYTES} bytes"
+        end
+        self.class.argon2_hasher.create(password)
       end
 
       private
@@ -94,49 +104,85 @@ module Devise
         attributes = { encrypted_password: password_digest(password) }
         attributes[:password_salt] = nil if migrate_hash_from_devise_argon2_v1?
 
-        if self.persisted?
-          update_without_callbacks(attributes)
-        else
-          self.assign_attributes(attributes)
-        end
+        persisted? ? update_without_callbacks(attributes) : assign_attributes(attributes)
+        @stored_work_factors = nil
+        @configured_work_factors = nil
         @migrate_v1 = nil
       end
 
       def update_without_callbacks(attributes)
-        if respond_to?(:set)
-          self.set(attributes)
+        if respond_to?(:update_columns)
+          update_columns(attributes)
+        elsif respond_to?(:set)
+          set(attributes)
         else
-          self.update_columns(attributes)
+          raise NotImplementedError,
+            "#{self.class.name} does not implement update_columns or set; " \
+            "cannot persist encrypted_password without triggering callbacks."
         end
       end
 
       def outdated_work_factors?
+        configured_work_factors != stored_work_factors
+      end
+
+      def stored_work_factors
+        @stored_work_factors ||= parse_stored_work_factors
+      end
+
+      def parse_stored_work_factors
         hash_format = ::Argon2::HashFormat.new(encrypted_password)
-        current_work_factors = {
+        {
           t_cost: hash_format.t_cost,
           m_cost: hash_format.m_cost,
           p_cost: hash_format.p_cost
         }
-        current_work_factors != configured_work_factors
+      rescue ::Argon2::ArgonHashFail
+        nil
+      end
+
+      def invalidate_instance_caches!
+        @stored_work_factors = nil
+        @migrate_v1 = nil
+      end
+
+      def invalidate_all_caches!
+        invalidate_instance_caches!
+        @configured_work_factors = nil
       end
 
       def configured_work_factors
+        @configured_work_factors ||= compute_work_factors
+      end
+
+      def compute_work_factors
         use_defaults = ::Argon2::VERSION >= '2.3.0'
         opts = self.class.argon2_options
-        work_factors = {
+        explicit = opts.slice(:t_cost, :m_cost, :p_cost)
+        factors = default_work_factors(use_defaults).merge(explicit)
+
+        if opts[:profile] && use_defaults
+          profile_factors = ::Argon2::Profiles[opts[:profile]]
+          conflicting = explicit.keys & profile_factors.keys
+          if conflicting.any?
+            Devise::Models::Argon2.logger.warn(
+              "[devise-argon2] Profile overrides explicit #{conflicting.join(', ')} " \
+              "in argon2_options"
+            )
+          end
+          factors.merge!(profile_factors)
+        end
+
+        factors[:m_cost] = 1 << Devise::Models::Argon2.normalize_m_cost(factors[:m_cost])
+        factors
+      end
+
+      def default_work_factors(use_defaults)
+        {
           t_cost: use_defaults ? ::Argon2::Password::DEFAULT_T_COST : 2,
           m_cost: use_defaults ? ::Argon2::Password::DEFAULT_M_COST : 16,
           p_cost: use_defaults ? ::Argon2::Password::DEFAULT_P_COST : 1
-        }.merge(opts.slice(:t_cost, :m_cost, :p_cost))
-
-        if opts[:profile] && use_defaults
-          work_factors.merge!(::Argon2::Profiles[opts[:profile]])
-        end
-
-        work_factors[:m_cost] = Devise::Models::Argon2.normalize_m_cost(work_factors[:m_cost])
-        work_factors[:m_cost] = (1 << work_factors[:m_cost])
-
-        work_factors
+        }
       end
 
       def migrate_hash_from_devise_argon2_v1?
@@ -157,6 +203,8 @@ module Devise
           self.password_salt = nil if migrate_hash_from_devise_argon2_v1?
           block.call(*args)
         end
+      ensure
+        @migrate_v1 = nil
       end
 
       def with_argon2_transaction(&block)
@@ -235,13 +283,78 @@ module Devise
       DUMMY_SECRET = "dummy".freeze
 
       def dummy_argon2_verify(password)
-        ::Argon2::Password.verify_password(password, DUMMY_HASH, DUMMY_SECRET)
+        factors = configured_work_factors
+        dummy_hash = "$argon2id$v=19$m=#{factors[:m_cost]},t=#{factors[:t_cost]},p=#{factors[:p_cost]}$dummy$dummy"
+        ::Argon2::Password.verify_password(password, dummy_hash, DUMMY_SECRET)
       rescue ::Argon2::ArgonHashFail, ::ArgumentError
         false
       end
 
       module ClassMethods
         Devise::Models.config(self, :argon2_options)
+
+        HASHER_RELEVANT_OPTIONS = %i[m_cost t_cost p_cost secret profile].freeze
+        HASHER_MUTEX = Mutex.new
+
+        def argon2_hasher
+          validate_argon2_options!
+
+          cache_key = argon2_options.slice(*HASHER_RELEVANT_OPTIONS)
+          cache_key[:pepper] = pepper
+          cache_key.freeze
+
+          HASHER_MUTEX.synchronize do
+            return @argon2_hasher if @argon2_hasher && @argon2_hasher_cache_key == cache_key
+
+            opts = argon2_options.slice(*HASHER_RELEVANT_OPTIONS)
+            opts[:m_cost] = Devise::Models::Argon2.normalize_m_cost(opts[:m_cost]) if opts.key?(:m_cost)
+            opts[:secret] ||= pepper
+            @argon2_hasher = ::Argon2::Password.new(opts)
+            @argon2_hasher_cache_key = cache_key
+            @argon2_hasher
+          end
+        end
+
+        def validate_argon2_options!
+          opts = argon2_options
+
+          %i[t_cost m_cost p_cost].each do |key|
+            next unless opts.key?(key)
+            unless opts[key].is_a?(Integer) && opts[key] > 0
+              raise ArgumentError,
+                "argon2_options[:#{key}] must be a positive integer, got #{opts[key].inspect}"
+            end
+          end
+
+          if opts[:t_cost] && opts[:t_cost] > 100
+            raise ArgumentError, "argon2_options[:t_cost] too large (#{opts[:t_cost]}), max recommended: 100"
+          end
+
+          if opts.key?(:secret) && !opts[:secret].nil? && !opts[:secret].is_a?(String)
+            raise ArgumentError,
+              "argon2_options[:secret] must be a String, got #{opts[:secret].class}"
+          end
+
+          if opts[:secret].is_a?(String) && opts[:secret].bytesize > 32
+            Devise::Models::Argon2.logger.warn(
+              "[devise-argon2] argon2_options[:secret] is #{opts[:secret].bytesize} bytes, " \
+              "max recommended: 32. Longer secrets are hashed internally by Argon2, " \
+              "which does not increase security."
+            )
+          end
+
+          if opts[:profile]
+            if ::Argon2::VERSION >= '2.3.0'
+              begin
+                ::Argon2::Profiles[opts[:profile]]
+              rescue ::NotImplementedError
+                raise ArgumentError,
+                  "argon2_options[:profile] #{opts[:profile].inspect} is not valid. " \
+                  "Available profiles: #{::Argon2::Profiles.to_a.map(&:downcase).join(', ')}"
+              end
+            end
+          end
+        end
       end
     end
   end

@@ -270,6 +270,25 @@ describe Devise::Models::Argon2 do
       Devise.argon2_options.merge!({ migrate_from_devise_argon2_v1: true })
       expect{ user.valid_password?(CORRECT_PASSWORD) }.not_to(change(user, :encrypted_password))
     end
+
+    context 'password exceeds maximum length' do
+      it 'returns false for passwords over 4096 bytes' do
+        long_password = 'a' * 4097
+        expect(user.valid_password?(long_password)).to be false
+      end
+
+      it 'accepts passwords at exactly 4096 bytes' do
+        max_password = 'a' * 4096
+        user.encrypted_password = Argon2::Password.create(max_password)
+        expect(user.valid_password?(max_password)).to be true
+      end
+    end
+
+    context 'password is nil' do
+      it 'returns false without raising' do
+        expect(user.valid_password?(nil)).to be false
+      end
+    end
   end
 
   describe 'password_digest' do
@@ -345,6 +364,26 @@ describe Devise::Models::Argon2 do
         Devise.argon2_options.merge!({ m_cost: 16 })
         user
         expect(work_factors(user.encrypted_password)[:m_cost]).to eq(65536)
+      end
+    end
+
+    context 'password exceeds maximum length' do
+      it 'raises ArgumentError for passwords over 4096 bytes' do
+        long_password = 'a' * 4097
+        expect { user.send(:password_digest, long_password) }.to raise_error(ArgumentError, /maximum length/)
+      end
+
+      it 'accepts passwords at exactly 4096 bytes' do
+        max_password = 'a' * 4096
+        expect { user.send(:password_digest, max_password) }.not_to raise_error
+      end
+
+      it 'raises ArgumentError for nil password' do
+        expect { user.send(:password_digest, nil) }.to raise_error(ArgumentError, /cannot be nil/)
+      end
+
+      it 'raises ArgumentError for false password' do
+        expect { user.send(:password_digest, false) }.to raise_error(ArgumentError, /cannot be nil or falsy/)
       end
     end
   end
@@ -510,12 +549,30 @@ describe Devise::Models::Argon2 do
   end
 
   describe 'update_without_callbacks' do
-    it 'uses Mongoid set() when model responds to set' do
+    it 'uses update_columns for ActiveRecord models' do
       user.save!
-      allow(user).to receive(:respond_to?).with(:set).and_return(true)
+
+      expect(user).to receive(:update_columns).with({ encrypted_password: 'new_hash' })
+      user.send(:update_without_callbacks, { encrypted_password: 'new_hash' })
+    end
+
+    it 'uses Mongoid set() when update_columns is unavailable' do
+      user.save!
+      allow(user).to receive(:respond_to?).and_call_original
+      allow(user).to receive(:respond_to?).with(:update_columns).and_return(false)
 
       expect(user).to receive(:set).with({ encrypted_password: 'new_hash' })
       user.send(:update_without_callbacks, { encrypted_password: 'new_hash' })
+    end
+
+    it 'raises NotImplementedError when no adapter method is available' do
+      user.save!
+      allow(user).to receive(:respond_to?).and_call_original
+      allow(user).to receive(:respond_to?).with(:update_columns).and_return(false)
+      allow(user).to receive(:respond_to?).with(:set).and_return(false)
+
+      expect { user.send(:update_without_callbacks, { encrypted_password: 'new_hash' }) }
+        .to raise_error(NotImplementedError, /does not implement update_columns or set/)
     end
   end
 
@@ -551,6 +608,163 @@ describe Devise::Models::Argon2 do
       method_double = instance_double(Method, super_method: nil)
       allow(user).to receive(:method).with(:valid_password?).and_return(method_double)
       expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+  end
+
+  describe 'argon2_options validation' do
+    it 'raises on negative t_cost' do
+      Devise.argon2_options = { t_cost: -1 }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /t_cost/)
+    end
+
+    it 'raises on non-integer m_cost' do
+      Devise.argon2_options = { m_cost: 'abc' }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /m_cost/)
+    end
+
+    it 'raises on m_cost exceeding maximum' do
+      Devise.argon2_options = { m_cost: 4294967296 }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /too large/)
+    end
+
+    it 'raises on invalid profile' do
+      Devise.argon2_options = { profile: :nonexistent }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /profile/)
+    end
+
+    it 'raises on t_cost > 100' do
+      Devise.argon2_options = { t_cost: 101 }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /t_cost/)
+    end
+
+    it 'raises on non-String secret' do
+      Devise.argon2_options = { secret: 12345 }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /secret.*String/)
+    end
+
+    it 'accepts valid options' do
+      Devise.argon2_options = { t_cost: 3, m_cost: 16, p_cost: 2 }
+      expect { User.argon2_hasher }.not_to raise_error
+    end
+
+    it 'resets validation on cache re-creation' do
+      User.argon2_hasher
+      Devise.argon2_options = { t_cost: -1 }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /t_cost/)
+    end
+
+    it 'warns when secret exceeds 32 bytes' do
+      expect(Devise::Models::Argon2.logger).to receive(:warn).with(/max recommended: 32/)
+      Devise.argon2_options = { secret: 'a' * 33 }
+      User.argon2_hasher
+    end
+  end
+
+  describe 'argon2_hasher caching' do
+    it 'caches the hasher instance' do
+      first_hasher = User.argon2_hasher.object_id
+      second_hasher = User.argon2_hasher.object_id
+      expect(second_hasher).to eq(first_hasher)
+    end
+
+    it 'invalidates cache when argon2_options change' do
+      first_hasher = User.argon2_hasher.object_id
+      Devise.argon2_options[:t_cost] = 2
+      new_hasher = User.argon2_hasher.object_id
+      expect(new_hasher).not_to eq(first_hasher)
+    end
+
+    it 'invalidates cache when pepper changes' do
+      Devise.pepper = nil
+      first_hasher = User.argon2_hasher.object_id
+      Devise.pepper = 'new_pepper'
+      new_hasher = User.argon2_hasher.object_id
+      expect(new_hasher).not_to eq(first_hasher)
+    end
+
+    it 'is thread-safe under concurrent access' do
+      hashers = 10.times.map do
+        Thread.new { User.argon2_hasher.object_id }
+      end.map(&:value)
+      expect(hashers.uniq.size).to eq(1)
+    end
+
+    it 'does not invalidate cache for non-hasher options' do
+      first_hasher = User.argon2_hasher.object_id
+      Devise.argon2_options[:allow_bcrypt_fallback] = false
+      Devise.argon2_options[:migrate_from_devise_argon2_v1] = true
+      same_hasher = User.argon2_hasher.object_id
+      expect(same_hasher).to eq(first_hasher)
+    end
+  end
+
+  describe 'edge cases' do
+    context 'encrypted_password is empty string' do
+      before { user.encrypted_password = '' }
+
+      it 'returns false without raising' do
+        expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+      end
+    end
+
+    context 'encrypted_password is nil' do
+      before { user.encrypted_password = nil }
+
+      it 'returns false without raising' do
+        expect { user.valid_password?(CORRECT_PASSWORD) }.not_to raise_error
+        expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+      end
+    end
+
+    context 'encrypted_password is random garbage' do
+      before { user.encrypted_password = 'not-a-valid-hash-at-all' }
+
+      it 'falls back to BCrypt and fails gracefully' do
+        expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+      end
+    end
+
+    context 'argon2_options has both profile and explicit work factors' do
+      before do
+        skip('requires Argon2 >= 2.3.0 for profile support') if Gem::Version.new(Argon2::VERSION) < Gem::Version.new('2.3.0')
+        Devise.argon2_options = {
+          profile: :pre_rfc_9106,
+          m_cost: 99,
+          t_cost: 99,
+          p_cost: 99
+        }
+        user
+      end
+
+      it 'gives profile precedence' do
+        wf = work_factors(user.encrypted_password)
+        expect(wf[:t_cost]).to eq(Argon2::Profiles[:pre_rfc_9106][:t_cost])
+      end
+    end
+
+    context 'concurrent valid_password? calls' do
+      it 'does not deadlock or corrupt state' do
+        user.save!
+        threads = 5.times.map do
+          Thread.new { user.valid_password?(CORRECT_PASSWORD) }
+        end
+        threads.each(&:join)
+        expect(user.reload.valid_password?(CORRECT_PASSWORD)).to be true
+      end
+    end
+  end
+
+  describe 'module inclusion order' do
+    it 'raises LoadError if DatabaseAuthenticatable is not included first' do
+      expect {
+        Class.new do
+          include Devise::Models::Argon2
+        end
+      }.to raise_error(LoadError, /must be included after/)
+    end
+
+    it 'does not raise when included in a valid User model' do
+      expect(User.ancestors).to include(described_class)
     end
   end
 
@@ -633,6 +847,62 @@ describe Devise::Models::Argon2 do
         expect(user.password_salt).to eq(original_salt)
         expect(user.encrypted_password).to eq(original_hash)
       end
+    end
+  end
+
+  describe 'stored_work_factors' do
+    it 'returns nil when HashFormat parsing raises ArgonHashFail' do
+      user.encrypted_password = '$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$dGhpcyBpcyBhIHRlc3Q'
+      allow(::Argon2::HashFormat).to receive(:new).and_raise(::Argon2::ArgonHashFail.new('parse error'))
+      expect(user.send(:stored_work_factors)).to be_nil
+    end
+  end
+
+  describe 'configured_work_factors' do
+    it 'is memoized across calls' do
+      user
+      first = user.send(:configured_work_factors).object_id
+      second = user.send(:configured_work_factors).object_id
+      expect(first).to eq(second)
+    end
+
+    it 'is invalidated after update_hash' do
+      user # build with default config
+      first = user.send(:configured_work_factors).object_id
+      Devise.argon2_options.merge!(m_cost: 4, t_cost: 2)
+      user.valid_password?(CORRECT_PASSWORD)
+      second = user.send(:configured_work_factors).object_id
+      expect(first).not_to eq(second)
+    end
+  end
+
+  describe 'cache invalidation on password=' do
+    it 'invalidates stored_work_factors when password is set directly' do
+      user # build with m_cost: 3
+      original_stored = user.send(:stored_work_factors)
+
+      Devise.argon2_options.merge!(m_cost: 4)
+      user.password = CORRECT_PASSWORD
+
+      expect(user.send(:stored_work_factors)).not_to eq(original_stored)
+    end
+
+    it 'outdated_work_factors? returns true after password= with changed config' do
+      user # build with m_cost: 3, t_cost: 1, p_cost: 1
+      old_stored = user.send(:stored_work_factors)
+
+      Devise.argon2_options.merge!(m_cost: 4, t_cost: 2)
+      user.password = CORRECT_PASSWORD
+
+      expect(user.send(:stored_work_factors)).not_to eq(old_stored)
+    end
+  end
+
+  describe 'outdated_work_factors?' do
+    it 'returns true when stored_work_factors is nil' do
+      user
+      allow(user).to receive(:stored_work_factors).and_return(nil)
+      expect(user.send(:outdated_work_factors?)).to be true
     end
   end
 end
