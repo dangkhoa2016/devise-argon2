@@ -74,6 +74,26 @@ describe Devise::Models::Argon2 do
       include_examples 'a password is validated if and only if it is correct'
     end
 
+    context 'argon2_options[:secret] is an empty string' do
+      before do
+        Devise.pepper = 'devise pepper'
+        Devise.argon2_options[:secret] = ''
+      end
+
+      include_examples 'a password is validated if and only if it is correct'
+
+      it 'treats empty string as a valid secret, not as falsy' do
+        user
+        expect(
+          ::Argon2::Password.verify_password(
+            CORRECT_PASSWORD,
+            user.encrypted_password,
+            ''
+          )
+        ).to be true
+      end
+    end
+
     context 'encrypted_password is a BCrypt hash' do
       before do
         Devise.pepper = 'devise pepper'
@@ -384,9 +404,82 @@ describe Devise::Models::Argon2 do
     end
   end
 
+  describe 'timing attack mitigation' do
+    it 'dummy_argon2_verify does not raise' do
+      expect(user.send(:dummy_argon2_verify, CORRECT_PASSWORD)).to be false
+    end
+
+    it 'processes invalid hash format without error' do
+      user.encrypted_password = 'not-a-valid-hash'
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+
+    it 'runs dummy verify on a valid Argon2 hash to equalise timing with the legacy branch' do
+      expect(user).to receive(:dummy_argon2_verify).with(CORRECT_PASSWORD).and_call_original
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be true
+    end
+
+    it 'runs dummy verify on a BCrypt hash to equalise timing with the Argon2 branch' do
+      bcrypt_hash = BCrypt::Password.create("#{CORRECT_PASSWORD}#{Devise.pepper}", cost: 4)
+      user.encrypted_password = bcrypt_hash
+      expect(user).to receive(:dummy_argon2_verify).with(CORRECT_PASSWORD).and_call_original
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be true
+    end
+
+    it 'runs dummy verify on garbage input without raising' do
+      user.encrypted_password = 'not-a-real-hash'
+      expect(user).to receive(:dummy_argon2_verify).with(CORRECT_PASSWORD).and_call_original
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+  end
+
+  describe 'BCrypt fallback' do
+    context 'allow_bcrypt_fallback is false' do
+      before do
+        Devise.argon2_options.merge!({ allow_bcrypt_fallback: false })
+        bcrypt_hash = BCrypt::Password.create("#{CORRECT_PASSWORD}#{Devise.pepper}", cost: 4)
+        user.encrypted_password = bcrypt_hash
+      end
+
+      it 'rejects BCrypt hash even with correct password' do
+        expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+      end
+
+      it 'does not update the hash' do
+        expect { user.valid_password?(CORRECT_PASSWORD) }.not_to(change(user, :encrypted_password))
+      end
+    end
+
+    context 'allow_bcrypt_fallback is true (default)' do
+      before do
+        Devise.pepper = 'devise pepper'
+        bcrypt_hash = BCrypt::Password.create("#{CORRECT_PASSWORD}#{Devise.pepper}", cost: 4)
+        user.encrypted_password = bcrypt_hash
+      end
+
+      it 'accepts BCrypt hash with correct password' do
+        expect(user.valid_password?(CORRECT_PASSWORD)).to be true
+      end
+
+      it 'updates hash on correct password' do
+        expect { user.valid_password?(CORRECT_PASSWORD) }.to change(user, :encrypted_password)
+      end
+    end
+  end
+
+  describe 'dummy_argon2_verify' do
+    it 'rescues errors and returns false' do
+      allow(::Argon2::Password).to receive(:verify_password)
+        .and_raise(::Argon2::ArgonHashFail.new('decode error'))
+
+      expect(user.send(:dummy_argon2_verify, 'test')).to be false
+    end
+  end
+
   describe 'with_argon2_transaction' do
     it 'yields directly when model has no transaction method' do
       allow(user.class).to receive(:respond_to?).with(:transaction).and_return(false)
+
       result = nil
       user.send(:with_argon2_transaction) { result = :executed }
       expect(result).to eq(:executed)
@@ -417,15 +510,47 @@ describe Devise::Models::Argon2 do
   end
 
   describe 'update_without_callbacks' do
-    it 'uses Mongoid set() when Mongoid is available and model is registered' do
+    it 'uses Mongoid set() when model responds to set' do
       user.save!
-      mongoid_module = Module.new
-      models_list = [user.class]
-      stub_const('Mongoid', mongoid_module)
-      allow(mongoid_module).to receive(:models).and_return(models_list)
-      allow(user).to receive(:set)
+      allow(user).to receive(:respond_to?).with(:set).and_return(true)
+
+      expect(user).to receive(:set).with({ encrypted_password: 'new_hash' })
       user.send(:update_without_callbacks, { encrypted_password: 'new_hash' })
-      expect(user).to have_received(:set).with({ encrypted_password: 'new_hash' })
+    end
+  end
+
+  describe 'logger' do
+    it 'allows setting a custom logger' do
+      custom_logger = ::Logger.new(nil)
+      Devise::Models::Argon2.logger = custom_logger
+      expect(Devise::Models::Argon2.logger).to eq(custom_logger)
+    end
+
+    it 'falls back to STDOUT logger when Rails is not available' do
+      Devise::Models::Argon2.instance_variable_set(:@logger, nil)
+      hide_const('Rails')
+      expect(Devise::Models::Argon2.logger).to be_a(::Logger)
+    end
+  end
+
+  describe 'legacy_verify error handling' do
+    it 'rescues BCrypt::Errors::InvalidHash gracefully' do
+      user.encrypted_password = 'some-non-argon2-string'
+      expect(user).to receive(:method).with(:valid_password?).and_raise(BCrypt::Errors::InvalidHash.new('invalid'))
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+
+    it 'rescues unexpected errors from BCrypt fallback gracefully' do
+      user.encrypted_password = 'some-non-argon2-string'
+      expect(user).to receive(:method).with(:valid_password?).and_raise(StandardError.new('unexpected'))
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+
+    it 'returns false safely when super_method is nil (broken inclusion chain)' do
+      user.encrypted_password = 'some-non-argon2-string'
+      method_double = instance_double(Method, super_method: nil)
+      allow(user).to receive(:method).with(:valid_password?).and_return(method_double)
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
     end
   end
 
