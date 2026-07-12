@@ -19,3 +19,6 @@ if ENV['ORM'] == 'mongoid'
 end
 
 gem 'sqlite3', '~> 2.8'
+
+gem 'ostruct'
+gem 'cgi'

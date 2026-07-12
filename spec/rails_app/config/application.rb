@@ -1,4 +1,4 @@
-ORM = (ENV['ORM'] || 'active_record')
+ORM = (ENV['ORM'] || 'active_record') unless defined?(ORM)
 
 require "rails"
 
