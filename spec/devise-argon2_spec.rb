@@ -216,7 +216,7 @@ describe Devise::Models::Argon2 do
         )
       end
 
-      if Argon2::VERSION >= '2.3.0'
+      if Gem::Version.new(Argon2::VERSION) >= Gem::Version.new('2.3.0')
         it 'updates work factors if they changed via profile option' do
           # Build user with argon2 default work factors (which match the RFC_9106_LOW_MEMORY
           # profile.)
@@ -237,7 +237,7 @@ describe Devise::Models::Argon2 do
           )
         end
 
-        it 'gives precendence to the profile option over explicit configuration of work factors' do
+        it 'gives precedence to the profile option over explicit configuration of work factors' do
           Devise.argon2_options = {
             m_cost: Argon2::Profiles[:pre_rfc_9106][:m_cost] + 1,
             t_cost: Argon2::Profiles[:pre_rfc_9106][:t_cost] + 1,
@@ -443,6 +443,24 @@ describe Devise::Models::Argon2 do
     end
   end
 
+  describe 'default_work_factors' do
+    it 'uses legacy defaults when ARGON2_2_3_PLUS is false' do
+      stub_const('Devise::Models::Argon2::ARGON2_2_3_PLUS', false)
+      Devise::Models::Argon2.reset_caches!
+      legacy = Devise::Models::Argon2.default_work_factors
+      expect(legacy).to eq({ t_cost: 2, m_cost: 16, p_cost: 1 })
+      Devise::Models::Argon2.reset_caches!
+    end
+
+    it 'is thread-safe under concurrent access' do
+      Devise::Models::Argon2.reset_caches!
+      results = 10.times.map do
+        Thread.new { Devise::Models::Argon2.default_work_factors }
+      end.map(&:value)
+      expect(results.uniq.size).to eq(1)
+    end
+  end
+
   describe 'timing attack mitigation' do
     it 'dummy_argon2_verify does not raise' do
       expect(user.send(:dummy_argon2_verify, CORRECT_PASSWORD)).to be false
@@ -515,6 +533,41 @@ describe Devise::Models::Argon2 do
     end
   end
 
+  describe 'dummy_hash' do
+    it 'is memoized across calls' do
+      first = user.send(:dummy_hash)
+      second = user.send(:dummy_hash)
+      expect(first).to eq(second)
+      expect(first.object_id).to eq(second.object_id)
+    end
+
+    it 'uses configured work factors' do
+      dummy = user.send(:dummy_hash)
+      expect(dummy).to include("m=#{1 << DEFAULT_M_COST}")
+      expect(dummy).to include("t=#{DEFAULT_T_COST}")
+      expect(dummy).to include("p=#{DEFAULT_P_COST}")
+    end
+
+    it 'falls back to default hash when config is invalid' do
+      user # create user with valid config first
+      allow(user).to receive(:configured_work_factors).and_raise(ArgumentError.new('invalid config'))
+      dummy = user.send(:dummy_hash)
+      defaults = Devise::Models::Argon2.default_work_factors
+      m_log2 = Devise::Models::Argon2.normalize_m_cost(defaults[:m_cost])
+      expected = "$argon2id$v=19$m=#{1 << m_log2},t=#{defaults[:t_cost]},p=#{defaults[:p_cost]}$#{Devise::Models::Argon2::DUMMY_SALT_B64}$dummy"
+      expect(dummy).to eq(expected)
+    end
+
+    it 'is invalidated after update_hash' do
+      user # build user
+      first = user.send(:dummy_hash)
+      Devise.argon2_options.merge!(m_cost: 4, t_cost: 2)
+      user.valid_password?(CORRECT_PASSWORD)
+      second = user.send(:dummy_hash)
+      expect(first).not_to eq(second)
+    end
+  end
+
   describe 'with_argon2_transaction' do
     it 'yields directly when model has no transaction method' do
       allow(user.class).to receive(:respond_to?).with(:transaction).and_return(false)
@@ -584,7 +637,7 @@ describe Devise::Models::Argon2 do
     end
 
     it 'falls back to STDOUT logger when Rails is not available' do
-      Devise::Models::Argon2.instance_variable_set(:@logger, nil)
+      Devise::Models::Argon2.reset_caches!
       hide_const('Rails')
       expect(Devise::Models::Argon2.logger).to be_a(::Logger)
     end
@@ -594,6 +647,20 @@ describe Devise::Models::Argon2 do
     it 'rescues BCrypt::Errors::InvalidHash gracefully' do
       user.encrypted_password = 'some-non-argon2-string'
       expect(user).to receive(:method).with(:valid_password?).and_raise(BCrypt::Errors::InvalidHash.new('invalid'))
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+
+    it 'rescues BCrypt::Errors::InvalidSalt gracefully' do
+      user.encrypted_password = 'some-non-argon2-string'
+      expect(user).to receive(:method).with(:valid_password?).and_raise(BCrypt::Errors::InvalidSalt.new)
+      expect(Devise::Models::Argon2.logger).to receive(:warn).with(/salt\/cost error/)
+      expect(user.valid_password?(CORRECT_PASSWORD)).to be false
+    end
+
+    it 'rescues BCrypt::Errors::InvalidCost gracefully' do
+      user.encrypted_password = 'some-non-argon2-string'
+      expect(user).to receive(:method).with(:valid_password?).and_raise(BCrypt::Errors::InvalidCost.new)
+      expect(Devise::Models::Argon2.logger).to receive(:warn).with(/salt\/cost error/)
       expect(user.valid_password?(CORRECT_PASSWORD)).to be false
     end
 
@@ -632,6 +699,19 @@ describe Devise::Models::Argon2 do
       expect { User.argon2_hasher }.to raise_error(ArgumentError, /profile/)
     end
 
+    it 'raises on profile when argon2 is too old' do
+      stub_const('Devise::Models::Argon2::ARGON2_2_3_PLUS', false)
+      Devise.argon2_options = { profile: :interactive }
+      expect { User.argon2_hasher }.to raise_error(ArgumentError, /requires argon2 >= 2.3/)
+    end
+
+    it 'raises on profile in compute_work_factors when argon2 is too old' do
+      user
+      stub_const('Devise::Models::Argon2::ARGON2_2_3_PLUS', false)
+      Devise.argon2_options = { profile: :interactive }
+      expect { user.send(:compute_work_factors) }.to raise_error(ArgumentError, /requires argon2 >= 2.3/)
+    end
+
     it 'raises on t_cost > 100' do
       Devise.argon2_options = { t_cost: 101 }
       expect { User.argon2_hasher }.to raise_error(ArgumentError, /t_cost/)
@@ -657,6 +737,25 @@ describe Devise::Models::Argon2 do
       expect(Devise::Models::Argon2.logger).to receive(:warn).with(/max recommended: 32/)
       Devise.argon2_options = { secret: 'a' * 33 }
       User.argon2_hasher
+    end
+
+    it 'warns when p_cost exceeds 16' do
+      expect(Devise::Models::Argon2.logger).to receive(:debug).with(/max recommended: 16/)
+      Devise.argon2_options = { p_cost: 17 }
+      User.validate_argon2_options!
+    end
+
+    if Gem::Version.new(Argon2::VERSION) >= Gem::Version.new('2.3.0')
+      it 'warns when profile overrides explicit work factors' do
+        expect(Devise::Models::Argon2.logger).to receive(:debug).with(/Profile overrides explicit/)
+        Devise.argon2_options = {
+          profile: :pre_rfc_9106,
+          m_cost: 4,
+          t_cost: 3,
+          p_cost: 2
+        }
+        User.argon2_hasher
+      end
     end
   end
 
