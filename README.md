@@ -120,6 +120,88 @@ end
 Note: If you do this before all of your users' passwords are migrated to the V2 format, they will be unable to log 
 in with their current passwords.
 
+## Configuration Reference
+
+### Argon2 Work Factors
+
+| Option | Default (argon2 >= 2.3) | Default (argon2 < 2.3) | Description |
+|--------|----------------------|----------------------|-------------|
+| `t_cost` | `DEFAULT_T_COST` (3) | 2 | Time cost (iterations) |
+| `m_cost` | `DEFAULT_M_COST` (16) | 16 | Memory cost as log2(KiB) |
+| `p_cost` | `DEFAULT_P_COST` (1) | 1 | Parallelism factor |
+
+### m_cost: log2 vs Absolute Values
+
+`m_cost` can be specified in two ways:
+
+- **log2 (recommended):** `m_cost: 16` means 2^16 = 65,536 KiB (64 MiB)
+- **Absolute:** `m_cost: 65536` is auto-converted to log2 (16)
+
+The gem auto-detects absolute values when `m_cost > 30` and converts them
+to log2. This prevents bit-shift overflow (`1 << 65536` would overflow).
+
+### Logging
+
+By default, `devise-argon2` uses `Rails.logger` when available, or falls back
+to `Logger.new($stdout)`. You can set a custom logger:
+
+```ruby
+Devise::Models::Argon2.logger = MyLogger.new
+```
+
+### BCrypt Fallback Control
+
+By default, when a user has a BCrypt hash, `devise-argon2` falls back to BCrypt
+verification and upgrades the hash to Argon2 on successful login. You can disable
+this fallback once all users have been migrated:
+
+```ruby
+class User < ApplicationRecord
+  devise :database_authenticatable,
+    :argon2,
+    argon2_options: { allow_bcrypt_fallback: false }
+end
+```
+
+When fallback is disabled and a BCrypt hash is encountered, the password is
+rejected and a warning is logged.
+
+### Timing Attack Mitigation
+
+To prevent timing attacks that could distinguish between Argon2 and non-Argon2
+hashes, `devise-argon2` always performs a dummy Argon2 verification before
+checking the actual hash. This ensures consistent response times regardless of
+the stored hash format. The dummy verification uses a fixed, known-invalid hash
+and rescues any Argon2 exceptions internally.
+
+### m_cost: `log2:` Keyword Argument
+
+The `log2:` parameter controls how `m_cost` is interpreted:
+
+```ruby
+# Auto-detect: values <= 30 are treated as log2, > 30 as absolute
+argon2_options: { m_cost: 16 }
+
+# Force log2 interpretation
+argon2_options: { m_cost: 65536, log2: true }  # Uses 65536 as log2 (not recommended)
+
+# Force absolute interpretation
+argon2_options: { m_cost: 16, log2: false }     # Converts to log2: Math.log2(16).to_i => 4
+```
+
+When not specified, the auto-detection heuristic (threshold at `m_cost > 30`)
+is used.
+
+### Troubleshooting
+
+**"BCrypt fallback attempted" warning:** This appears when `allow_bcrypt_fallback`
+is disabled but a user still has a BCrypt hash. Either migrate that user manually,
+or re-enable the fallback temporarily.
+
+**"m_cost overflow" error:** You're passing an absolute m_cost value that is too
+large or invalid. Use log2 notation (`m_cost: 16`). The gem will auto-convert
+absolute values greater than 30, but extremely large values may still overflow.
+
 
 ## Contributing
 
