@@ -282,11 +282,61 @@ describe Devise::Models::Argon2 do
         user.encrypted_password = Argon2::Password.create(max_password)
         expect(user.valid_password?(max_password)).to be true
       end
+
+      it 'short-circuits before calling Argon2 verify for oversized password' do
+        expect(::Argon2::Password).not_to receive(:verify_password)
+        expect(user.valid_password?('a' * 4097)).to be false
+      end
+
+      it 'honours argon2_options[:max_password_bytes] when lower than the default' do
+        Devise.argon2_options[:max_password_bytes] = 64
+        password_at_ceiling = 'a' * 64
+        user.encrypted_password = Argon2::Password.create(password_at_ceiling)
+        expect(user.valid_password?(password_at_ceiling)).to be true
+        expect(user.valid_password?('a' * 65)).to be false
+      ensure
+        Devise.argon2_options.delete(:max_password_bytes)
+      end
     end
 
     context 'password is nil' do
       it 'returns false without raising' do
         expect(user.valid_password?(nil)).to be false
+      end
+
+      it 'short-circuits before calling Argon2 verify' do
+        expect(::Argon2::Password).not_to receive(:verify_password)
+        expect(user.valid_password?(nil)).to be false
+      end
+    end
+
+    context 'password is false' do
+      it 'returns false without raising' do
+        expect(user.valid_password?(false)).to be false
+      end
+
+      it 'short-circuits before calling Argon2 verify' do
+        expect(::Argon2::Password).not_to receive(:verify_password)
+        expect(user.valid_password?(false)).to be false
+      end
+    end
+
+    context 'password is a non-String truthy value' do
+      it 'returns false for Integer 0 without raising NoMethodError' do
+        expect(user.valid_password?(0)).to be false
+      end
+
+      it 'returns false for Symbol without raising NoMethodError' do
+        expect(user.valid_password?(:foo)).to be false
+      end
+
+      it 'returns false for Array without raising NoMethodError' do
+        expect(user.valid_password?([])).to be false
+      end
+
+      it 'short-circuits before calling Argon2 verify' do
+        expect(::Argon2::Password).not_to receive(:verify_password)
+        expect(user.valid_password?(0)).to be false
       end
     end
   end
@@ -384,6 +434,19 @@ describe Devise::Models::Argon2 do
 
       it 'raises ArgumentError for false password' do
         expect { user.send(:password_digest, false) }.to raise_error(ArgumentError, /cannot be nil or falsy/)
+      end
+
+      it 'raises ArgumentError for non-String input without bytesize' do
+        expect { user.send(:password_digest, 123) }.to raise_error(ArgumentError, /bytesize/)
+        expect { user.send(:password_digest, :foo) }.to raise_error(ArgumentError, /bytesize/)
+      end
+
+      it 'honours argon2_options[:max_password_bytes]' do
+        Devise.argon2_options[:max_password_bytes] = 64
+        expect { user.send(:password_digest, 'a' * 65) }.to raise_error(ArgumentError, /maximum length of 64/)
+        expect { user.send(:password_digest, 'a' * 64) }.not_to raise_error
+      ensure
+        Devise.argon2_options.delete(:max_password_bytes)
       end
     end
   end

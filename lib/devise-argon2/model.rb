@@ -8,7 +8,8 @@ module Devise
   module Models
     module Argon2
       def valid_password?(password)
-        return false if !password || password.bytesize > MAX_PASSWORD_BYTES
+        return false unless password.respond_to?(:bytesize)
+        return false if password.bytesize > max_password_bytes
         invalidate_all_caches!
 
         # Run dummy Argon2 verify unconditionally so that every call path
@@ -41,19 +42,31 @@ module Devise
         set_password_with_v1_migration(new_password, new_password_confirmation) { super }
       end
 
+      # Default ceiling for password length. Can be overridden per-application
+      # via `Devise.argon2_options[:max_password_bytes]`. 4096 bytes aligns with
+      # the Argon2 reference implementation's practical limit; OWASP recommends
+      # a much lower value (64–128) for user-chosen passwords.
       MAX_PASSWORD_BYTES = 4096
 
       protected
 
       def password_digest(password)
         raise ArgumentError, "password cannot be nil or falsy" unless password
-        if password.bytesize > MAX_PASSWORD_BYTES
-          raise ArgumentError, "password exceeds maximum length of #{MAX_PASSWORD_BYTES} bytes"
+        ceiling = max_password_bytes
+        unless password.respond_to?(:bytesize)
+          raise ArgumentError, "password must respond to #bytesize, got #{password.class}"
+        end
+        if password.bytesize > ceiling
+          raise ArgumentError, "password exceeds maximum length of #{ceiling} bytes"
         end
         self.class.argon2_hasher.create(password)
       end
 
       private
+
+      def max_password_bytes
+        self.class.argon2_options.fetch(:max_password_bytes, MAX_PASSWORD_BYTES)
+      end
 
       def update_hash(password)
         attributes = { encrypted_password: password_digest(password) }
