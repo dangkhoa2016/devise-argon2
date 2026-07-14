@@ -1,14 +1,21 @@
-# devise-argon2 
-[![Gem Version](https://badge.fury.io/rb/devise-argon2.svg)](https://badge.fury.io/rb/devise-argon2)
-![](https://github.com/erdostom/devise-argon2/actions/workflows/test.yml/badge.svg)
+# devise-argon2
+![Test](https://github.com/dangkhoa2016/devise-argon2/actions/workflows/test.yml/badge.svg)
 
 A ruby gem that gives Devise models which use `database_authenticatable` the ability to hash
 passwords with Argon2id.
 
 ## Installation
 
+Add this line to your application's Gemfile:
+
+```ruby
+gem 'devise-argon2', git: 'https://github.com/dangkhoa2016/devise-argon2', branch: 'main'
 ```
-bundle add devise-argon2
+
+Then execute:
+
+```
+bundle install
 ```
 
 ## Usage
@@ -87,13 +94,13 @@ Please note that this works only if your database table has a field `password_sa
 
 ### Upgrade Steps
 
-1. Update your `Gemfile` to use `devise-argon2` version 2: `gem 'devise-argon2', '~> 2.0'`
+1. Update your `Gemfile` to use `devise-argon2` version 2: `gem 'devise-argon2', '~> 2.0', git: 'https://github.com/dangkhoa2016/devise-argon2'`
 1. Remove `devise-encryptable` from your `Gemfile`
 1. Run `bundle install`
 1. Remove the line `config.encryptor = :argon2` from `config/initializers/devise.rb`
 1. Change your Devise model by removing `:encryptable` and adding `:argon2, argon2_options: { migrate_from_devise_argon2_v1: true }`
     1. It should now look something like this
-   
+
 ```
 class User < ApplicationRecord
   devise :database_authenticatable,
@@ -117,7 +124,7 @@ class RemovePasswordSaltFromUsers < ActiveRecord::Migration[7.1]
 end
 ```
 
-Note: If you do this before all of your users' passwords are migrated to the V2 format, they will be unable to log 
+Note: If you do this before all of your users' passwords are migrated to the V2 format, they will be unable to log
 in with their current passwords.
 
 ## Configuration Reference
@@ -213,7 +220,7 @@ absolute values greater than 30, but extremely large values may still overflow.
 
 ## Contributors
 
-Please see here for full list of contributors: https://github.com/erdostom/devise-argon2/graphs/contributors
+Please see here for full list of contributors: https://github.com/dangkhoa2016/devise-argon2/graphs/contributors
 
 ## License
 
